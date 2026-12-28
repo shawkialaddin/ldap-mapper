@@ -6,7 +6,7 @@
 
 ![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)
 ![Works offline](https://img.shields.io/badge/works-offline-2E7D32)
-![Read-only by default](https://img.shields.io/badge/default-read--only-2E7D32)
+![Automatic limit tests](https://img.shields.io/badge/limit%20tests-automatic-2E7D32)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
 </div>
@@ -15,6 +15,7 @@ LDAP Mapper connects with the account Odoo will use and writes one JSON file con
 
 - the **technical name** of every user attribute, its type, format and length limits
 - **what can and cannot be written**, with the reason
+- the **real limits**, tested automatically against your server
 - the **operations** allowed on each attribute: set, add a value, clear
 - a proposed **Odoo field → LDAP attribute** mapping
 - a direct answer to **"can Odoo assign managers?"**
@@ -25,7 +26,7 @@ LDAP Mapper connects with the account Odoo will use and writes one JSON file con
 - [Install on an airgapped server](#install-on-an-airgapped-server)
 - [Usage](#usage)
 - [Reading the report](#reading-the-report)
-- [Live write test](#live-write-test)
+- [How the automatic tests work](#how-the-automatic-tests-work)
 - [Assigning managers from Odoo](#assigning-managers-from-odoo)
 - [Server support](#server-support)
 - [Security](#security)
@@ -40,7 +41,7 @@ python3 ldap_discovery.py \
   --ca-file company-ca.pem
 ```
 
-It asks for the password and creates `ldap_discovery.json`.
+It asks for the password, tests the limits by itself and creates `ldap_discovery.json`. There are no test users to prepare and no test values to write.
 
 > [!IMPORTANT]
 > Bind with the **same account Odoo will use**. The report describes that account's rights. An administrator would see almost everything as writable.
@@ -73,6 +74,7 @@ There is nothing to install. The two libraries it needs are pure Python and alre
 | `--target` | Check one specific user DN instead. Repeatable |
 | `--output` | Report path. Default `ldap_discovery.json` |
 | `--timeout` | Seconds. Default `30` |
+| `--read-only` | Skip the automatic tests and send no modify requests |
 | `--ca-file` | Your internal CA, in PEM format |
 | `--starttls` | Use StartTLS instead of LDAPS |
 | `--insecure-skip-verify` | Do not check the certificate. Testing only |
@@ -80,7 +82,7 @@ There is nothing to install. The two libraries it needs are pure Python and alre
 
 For unattended runs, set the password in `LDAP_BIND_PASSWORD` or use `--password-file`. It is deliberately not accepted on the command line, where other users could see it.
 
-**Exit codes:** `0` report written · `1` error · `2` report written, but the live write test failed (wrong options also return `2`)
+**Exit codes:** `0` report written · `1` error · `2` report written, but testing stopped because the server kept a test value (wrong options also return `2`)
 
 <details>
 <summary><b>More examples</b></summary>
@@ -127,7 +129,17 @@ One entry from `attributes`:
   "mandatory": false,
   "writable": "partial",
   "operations": { "set": "partial", "add_value": "no", "clear": "partial" },
-  "reasons": ["The account may write it on 2 of 3 sampled users; see rights_by_user."]
+  "reasons": ["The account may write it on 2 of 3 sampled users; see rights_by_user."],
+  "tested": {
+    "set": "accepted",
+    "clear": "accepted",
+    "several_values": "rejected",
+    "max_length": 128,
+    "longest_accepted": 128,
+    "schema_limit_enforced": true,
+    "accepts_arabic": true,
+    "length_counted_in": "characters"
+  }
 }
 ```
 
@@ -138,7 +150,7 @@ One entry from `attributes`:
 | `yes` | Writable on every sampled user | Safe to map |
 | `partial` | Writable on some users only | Look at `rights_by_user`; usually an OU without delegation |
 | `no` | Not writable | See `reasons` |
-| `unknown` | The server does not report rights | Run the [live write test](#live-write-test) |
+| `unknown` | Not determined | The attribute was not tested, or the test was unclear. Ask the administrator |
 
 ### Common reasons for `no`
 
@@ -153,21 +165,36 @@ One entry from `attributes`:
 > [!NOTE]
 > `odoo_mapping` is a proposal based on standard Odoo field names. The tool does not connect to Odoo, so review it against your own version and custom fields.
 
-## Live write test
+## How the automatic tests work
 
-Discovery is read-only. To prove that writing really works, add `--verify-write` with two test accounts:
+The published schema is not always the truth: some servers ignore their own limits, and others are stricter. So the tool asks the server directly.
 
-```bash
-python3 ldap_discovery.py --host dc1.example.com --bind-dn odoo.svc@example.com \
-  --ca-file company-ca.pem --verify-write \
-  --test-user    "CN=Test User,OU=Staff,DC=example,DC=com" \
-  --test-manager "CN=Test Manager,OU=Staff,DC=example,DC=com"
-```
+LDAP applies a modify request completely or not at all. Each test uses that rule:
 
-> [!WARNING]
-> This changes the directory for a moment. It sets the manager of `--test-user`, reads it back and restores the original. It also rewrites that user's mapped values with the same content. Use a test account, and expect entries in the audit log. If the original manager cannot be restored, the tool prints it so you can set it back by hand.
+1. **Replace** the attribute with a test value.
+2. **Delete** a value that cannot exist. This always fails, so the server discards step 1 too.
 
-Attributes that are empty on the test user are skipped, so fill them in first if you want them tested.
+If the server objects to step 2, it had accepted the test value. If it objects to step 1, the error says why: too long, wrong format or no permission.
+
+| Tested | Result in `tested` |
+|---|---|
+| Can the account write it? | `set` |
+| Can it be emptied? | `clear` |
+| Longest text accepted | `max_length`, or `null` if no limit was found up to `longest_accepted` |
+| Is the published limit enforced? | `schema_limit_enforced` |
+| Does it accept Arabic text? | `accepts_arabic` |
+| Is the limit in characters or bytes? | `length_counted_in` |
+| More than one value? | `several_values` |
+| Must the manager exist in the directory? | `value_must_exist` |
+
+**Safeguards**
+
+- The value is read back after every test. If a server ever keeps a test value, the tool restores the original, stops testing and says so.
+- Passwords, login names, account status and security attributes are never tested.
+- `tested` is `null` for attributes the account cannot write or that were skipped.
+
+> [!NOTE]
+> The tests run on real users, chosen automatically. Nothing is kept, but refused requests can appear in the server's logs, so tell your directory team before the first run. Use `--read-only` to skip the tests.
 
 ## Assigning managers from Odoo
 
@@ -198,10 +225,10 @@ Points to plan for:
 
 | Server | How rights are found | Tested |
 |---|---|---|
-| Active Directory | Calculated by the server (`allowedAttributesEffective`) | Against a Samba AD domain controller |
-| OpenLDAP | Not reported by the server; needs `--verify-write` | Yes |
+| Active Directory | Calculated by the server (`allowedAttributesEffective`) | On a Samba AD domain controller, not yet on Windows Server |
+| OpenLDAP | Automatic tests on each sampled user | Yes |
 | 389 Directory Server, FreeIPA | Get Effective Rights control | Not yet |
-| Other LDAPv3 servers | Needs `--verify-write` | Not yet |
+| Other LDAPv3 servers | Automatic tests on each sampled user | Not yet |
 
 **Not checked:** deleting, moving and renaming users, and resetting passwords. The report marks these `not_checked`.
 
@@ -211,6 +238,7 @@ Points to plan for:
 
 - Encrypted connection with certificate checking by default.
 - The password is never written to the report or printed.
+- Test values are discarded by the server, and each one is checked by reading back.
 - The report contains no attribute values, but it does contain user DNs, which usually include names, and details of your permissions. Treat it as confidential.
 - On Linux the report is readable only by the user who ran the tool, and `.gitignore` keeps default-named reports out of Git.
 

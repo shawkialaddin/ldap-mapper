@@ -47,12 +47,64 @@ class Attributes(unittest.TestCase):
         ops = self.report("sn", [right(ALICE.dn, "sn")], must=["sn"], single=False)["operations"]
         self.assertEqual(ops, {"set": "yes", "add_value": "yes", "clear": "no"})
 
-    def test_live_result_only_replaces_unknown(self):
-        unknown = self.report("title", [right(ALICE.dn, known=False)])
-        denied = self.report("mail", [right(ALICE.dn)])
-        ok = {"result": "success", "error": None}
-        ld.apply_live_results([unknown, denied], {"title": ok, "mail": ok})
-        self.assertEqual((unknown["writable"], denied["writable"]), ("yes", "no"))
+    def test_refused_test_write_overrules_announced_right(self):
+        item = self.report("title", [right(ALICE.dn, "title")])
+        ld.apply_tests([item], {"title": {"set": "denied", "error": "x", "clear": None}})
+        self.assertEqual((item["writable"], item["operations"]["set"]), ("no", "no"))
+
+
+class FakeServer:
+    """One attribute with a real limit; optionally breaks the all-or-nothing rule."""
+
+    def __init__(self, limit, in_bytes=False, rolls_back=True, value=b"Boss"):
+        self.limit, self.in_bytes, self.rolls_back, self.values = limit, in_bytes, rolls_back, [value]
+        self.result, self.response = {}, []
+
+    def search(self, base, *_, **__):
+        self.result = {"result": 0, "description": "success"}
+        self.response = [{"type": "searchResEntry", "dn": base, "raw_attributes": {"title": list(self.values)}}]
+
+    def modify(self, dn, changes):
+        steps = changes["title"]
+        values = [v if isinstance(v, bytes) else v.encode() for v in steps[0][1]]
+        size = max([len(v) if self.in_bytes else len(v.decode()) for v in values] or [0])
+        if size > self.limit:
+            code = 19
+        elif len(steps) == 1 or not self.rolls_back:
+            self.values, code = values, 0 if len(steps) == 1 else 16
+        else:
+            code = 16
+        self.result = {"result": code, "description": "code %d" % code}
+
+
+class AutomaticTests(unittest.TestCase):
+    def run_on(self, server, schema_max):
+        info = dict(meta("title"), max=schema_max, min=1)
+        return ld.test_limits(ld.Prober(server, None), ALICE.dn, info, [BOB.dn], "DC=x")
+
+    def test_finds_limit_with_and_without_schema_hint(self):
+        for real, schema_max in ((128, 128), (50, 128), (50, None), (1, None), (777, 128), (777, 20000)):
+            server = FakeServer(real)
+            result = self.run_on(server, schema_max)
+            if real > (schema_max or real):
+                self.assertIs(result["schema_limit_enforced"], False)
+            else:
+                self.assertEqual(result["max_length"], real)
+            self.assertEqual(server.values, [b"Boss"])
+
+    def test_bytes_or_characters(self):
+        self.assertEqual(self.run_on(FakeServer(64), 64)["length_counted_in"], "characters")
+        self.assertEqual(self.run_on(FakeServer(64, in_bytes=True), 64)["length_counted_in"], "bytes")
+
+    def test_server_without_rollback_is_restored_and_stops(self):
+        server = FakeServer(128, rolls_back=False)
+        with self.assertRaises(ld.NotRolledBack):
+            self.run_on(server, 128)
+        self.assertEqual(server.values, [b"Boss"])
+
+    def test_sensitive_attributes_are_never_probed(self):
+        for name in ("userPassword", "unicodePwd", "userAccountControl", "sAMAccountName", "servicePrincipalName"):
+            self.assertFalse(ld.can_probe(meta(name)))
 
 
 class Helpers(unittest.TestCase):
@@ -64,14 +116,6 @@ class Helpers(unittest.TestCase):
         self.assertTrue(ld.is_own_entry(me, "odoo.svc@x", None))
         self.assertTrue(ld.is_own_entry(me, None, "u:X\\odoo.svc"))
         self.assertFalse(ld.is_own_entry(ALICE, "odoo.svc@x", "u:X\\odoo.svc"))
-
-    def test_verify_needs_explicit_entries(self):
-        with self.assertRaises(SystemExit), open(os.devnull, "w") as null:
-            old, sys.stderr = sys.stderr, null
-            try:
-                ld.parse_args(["--host", "h", "--verify-write"])
-            finally:
-                sys.stderr = old
 
     def test_report_is_private(self):
         with tempfile.TemporaryDirectory() as folder:

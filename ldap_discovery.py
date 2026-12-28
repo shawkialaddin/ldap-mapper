@@ -6,8 +6,10 @@ operations of every user attribute, as seen by the account you bind with. Run
 it with the SAME account Odoo will use, otherwise the answer is about the wrong
 account.
 
-Read-only by default. The only code that modifies the directory is
-verify_writes(), which runs only with --verify-write.
+Limits and rights are tested automatically. Each test is a modify request whose
+last step always fails, so the server judges the value and then discards the
+whole request (LDAP modifies are all-or-nothing, RFC 4511 section 4.6). The value
+is read back after every test. Use --read-only to send no modify requests.
 
 All dependencies are bundled in ./vendor. No network access other than the LDAP
 server is needed. Python 3.8+.
@@ -28,13 +30,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 from ldap3 import (  # noqa: E402
-    ALL_ATTRIBUTES, BASE, MODIFY_REPLACE, NONE, SCHEMA, SUBTREE, SIMPLE, ANONYMOUS,
+    ALL_ATTRIBUTES, BASE, MODIFY_DELETE, MODIFY_REPLACE, NONE, SCHEMA, SUBTREE, SIMPLE, ANONYMOUS,
     Connection, Server, Tls,
 )
 from ldap3.core.exceptions import LDAPException  # noqa: E402
 from ldap3.utils.conv import escape_filter_chars  # noqa: E402
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # --------------------------------------------------------------------------
 # Reference tables
@@ -133,7 +135,20 @@ SPECIAL = {
     "manager": "The server does not detect loops (A manages B manages A). Check this in Odoo before writing.",
 }
 
-EXIT_OK, EXIT_ERROR, EXIT_VERIFY_FAILED = 0, 1, 2
+# Never probed, not even with a discarded write: passwords, logon and security
+# settings. Attempts on these can trigger alerts, and Odoo should not write them.
+NEVER_PROBE = {
+    "userpassword", "unicodepwd", "dbcspwd", "ntpwdhistory", "lmpwdhistory", "supplementalcredentials",
+    "pwdlastset", "useraccountcontrol", "accountexpires", "lockouttime", "samaccountname", "userprincipalname",
+    "serviceprincipalname", "altsecurityidentities", "sidhistory", "admincount", "primarygroupid",
+    "ntsecuritydescriptor", "msds-keycredentiallink", "msds-allowedtoactonbehalfofotheridentity",
+    "msds-allowedtodelegateto", "scriptpath", "logonhours", "userworkstations", "objectclass",
+    "usercertificate", "userpkcs12", "iscriticalsystemobject", "controlaccessrights", "mspkiaccountcredentials",
+    "mspkidpapimasterkeys", "mspki-credentialroamingtokens", "usersmimecertificate",
+}
+MAX_PROBE_LENGTH = 10000
+
+EXIT_OK, EXIT_ERROR, EXIT_NOT_ROLLED_BACK = 0, 1, 2
 
 
 class DiscoveryError(Exception):
@@ -557,7 +572,7 @@ def attribute_report(name, meta, users, rights, must, rdn):
         writable, reasons = "no", blocked
     elif not known:
         writable = "unknown"
-        reasons = ["The server did not report this account's rights. Use --verify-write to test."]
+        reasons = ["The server does not report this account's rights and the automatic test gave no clear answer."]
     elif len(yes) == len(known):
         writable = "yes"
     elif yes:
@@ -600,6 +615,7 @@ def odoo_mapping(attributes, matching_only=("login",)):
             "writable": attr["writable"] if attr else "no",
             "value_type": attr["value_type"] if attr else None,
             "max": attr["max"] if attr else None,
+            "tested_max_length": (attr.get("tested") or {}).get("max_length") if attr else None,
             "single_valued": attr["single_valued"] if attr else None,
             "use": "match_only" if field in matching_only else "sync",
             "note": None if attr else "None of %s exists for these users" % ", ".join(candidates),
@@ -607,36 +623,36 @@ def odoo_mapping(attributes, matching_only=("login",)):
     return rows
 
 
-def apply_live_results(attributes, results):
-    """Replace 'unknown' with what the live test proved. Rights reported by the
-    server for the whole sample are kept; one user cannot overrule them."""
+def apply_tests(attributes, tests):
+    """Attach test results; what the server really did overrules what it announced."""
     for attr in attributes:
-        test = results.get(attr["technical_name"])
-        if not test or test["result"] == "skipped":
+        test = tests.get(attr["technical_name"].lower())
+        attr["tested"] = test
+        if not test:
             continue
-        attr["live_test"] = test["result"]
-        if attr["writable"] != "unknown":
-            continue
-        verdict = "yes" if test["result"] == "success" else "no"
-        attr["writable"] = verdict
-        attr["operations"] = {op: verdict if v == "unknown" else v for op, v in attr["operations"].items()}
-        attr["reasons"] = ["live_test: %s on the test user only%s" % (
-            test["result"], " (%s)" % test["error"] if test["error"] else "")]
+        if test["set"] == "denied":
+            attr["writable"] = "no"
+            attr["operations"] = {op: "no" for op in attr["operations"]}
+            attr["reasons"] = ["access_denied: the server announced write access but refused the test write"]
+        elif test["set"] == "rejected":
+            attr["reasons"] = attr["reasons"] + ["test_value_rejected: %s" % test["error"]]
+        elif test["clear"] in ("denied", "rejected"):
+            attr["operations"]["clear"] = "no"
 
 
-def manager_report(attributes, server, verify):
+def manager_report(attributes, server):
     attr = next((a for a in attributes if a["technical_name"].lower() == "manager"), None)
     out = {"ldap_attribute": attr["technical_name"] if attr else None, "ready": "no", "blockers": []}
     if not attr:
         out["blockers"].append("These users have no 'manager' attribute in the schema. "
                                "On OpenLDAP the entries need the inetOrgPerson object class.")
         return out
-    state, tested = attr["writable"], (verify or {}).get("manager", {}).get("result")
-    if tested == "success" and attr["reasons"][:1] and attr["reasons"][0].startswith("live_test"):
-        out["note"] = "Proven on the test user only. Other users may have different access rules."
-    if tested == "failed":
+    state, test = attr["writable"], attr.get("tested") or {}
+    if test.get("set") == "accepted":
+        out["tested"] = "The server accepted a manager change in an automatic test, which was then discarded."
+    elif test.get("set") == "rejected":
         state = "no"
-        out["blockers"].append("The live write test failed: %s" % verify["manager"].get("error"))
+        out["blockers"].append("The server rejected a test value: %s" % test["error"])
     if server["read_only_server"]:
         state = "no"
         out["blockers"].append("This is a read-only endpoint (global catalog or RODC). Use a writable server.")
@@ -657,64 +673,201 @@ def manager_report(attributes, server, verify):
 
 
 # --------------------------------------------------------------------------
-# Live test (opt-in; the only code that writes)
+# Automatic tests (discarded writes)
 # --------------------------------------------------------------------------
 
-def modify(conn, dn, attr, values):
-    conn.modify(dn, {attr: [(MODIFY_REPLACE, values)]})
-    return None if conn.result["result"] == 0 else describe(conn.result)
+class NotRolledBack(Exception):
+    """The server kept a test value. All testing stops."""
 
 
-def verify_writes(conn, user_dn, manager_dn, names):
-    """Write each mapped attribute's current value back unchanged, then set and
-    restore the manager. Values never appear in the report."""
-    out = {"test_user": user_dn, "test_manager": manager_dn, "attributes": {}}
-    user, err = read(conn, user_dn, [ALL_ATTRIBUTES])
-    if not user:
-        raise DiscoveryError("Cannot read --test-user: %s" % (err or "not found"))
-    boss, err = read(conn, manager_dn, ["1.1"])
-    if not boss:
-        raise DiscoveryError("Cannot read --test-manager: %s" % (err or "not found"))
-    for name in names:
-        values = user.raw.get(name.lower())
-        if not values:
-            out["attributes"][name] = {"result": "skipped", "error": "no value on the test user"}
-            continue
-        err = modify(conn, user_dn, name, values)
-        out["attributes"][name] = {"result": "failed" if err else "success", "error": err}
+class Prober:
+    """Sends modify requests that are built to fail in their last step.
 
-    original = user.raw.get("manager", [])
-    step = {"result": "failed", "error": None, "restored": None}
-    out["manager"] = step
-    if [text(v).lower() for v in original] == [boss.dn.lower()]:
-        raise DiscoveryError("--test-manager is already the manager of --test-user; choose another person.")
-    try:
-        step["error"] = modify(conn, user_dn, "manager", [boss.dn])
-        if not step["error"]:
-            now, err = read(conn, user_dn, ["manager"])
-            if now and [v.lower() for v in now.all("manager")] == [boss.dn.lower()]:
-                step["result"] = "success"
-            else:
-                step["error"] = "The write was accepted but the new value was not read back (%s)" % (err or "mismatch")
-    except LDAPException as exc:
-        step["error"] = str(exc)
-    finally:
-        # Compare with the directory rather than trusting the steps above: after
-        # a timeout the change may or may not have been applied.
+    Step 1 replaces the attribute with a test value. Step 2 deletes a value that
+    cannot be there, which fails and cancels step 1. If the server complains
+    about step 2, it had accepted step 1.
+    """
+    ACCEPTED = {16, 18}  # noSuchAttribute, inappropriateMatching: step 2 failed
+    REJECTED = {11, 17, 19, 20, 21, 34, 53, 65}
+
+    def __init__(self, conn, reconnect):
+        self.conn, self.reconnect = conn, reconnect
+        self.count, self.failures, self.error = 0, 0, None
+
+    def current(self, dn, name):
+        entry, err = read(self.conn, dn, [name])
+        if not entry:
+            raise DiscoveryError("Cannot read %s back: %s" % (dn, err))
+        return entry.raw.get(name.lower(), [])
+
+    def probe(self, dn, name, values, sentinel):
+        """Returns accepted, rejected, denied or inconclusive."""
+        before = self.current(dn, name)
+        self.count += 1
+        self.error = None
         try:
-            now, _ = read(conn, user_dn, ["manager"])
-            if now and sorted(now.raw.get("manager", [])) == sorted(original):
-                step["restored"] = True
-            else:
-                err = modify(conn, user_dn, "manager", original)
-                now, _ = read(conn, user_dn, ["manager"])
-                step["restored"] = bool(not err and now and sorted(now.raw.get("manager", [])) == sorted(original))
-        except LDAPException:
-            step["restored"] = False
-        if not step["restored"]:
-            log("\n*** WARNING: the manager of %s was NOT restored. Set it back by hand to: %s ***\n"
-                % (user_dn, ", ".join(text(v) for v in original) or "(empty)"))
+            self.conn.modify(dn, {name: [(MODIFY_REPLACE, values), (MODIFY_DELETE, [sentinel])]})
+            code = self.conn.result["result"]
+            self.error = describe(self.conn.result)
+        except LDAPException as exc:
+            # Some servers drop the connection on an oversized request.
+            self.failures += 1
+            if self.failures > 3:
+                raise
+            code, self.error = -1, "connection lost: %s" % exc
+            self.conn = self.reconnect()
+        self.check(dn, name, values, before, code)
+        if code in self.ACCEPTED:
+            self.error = None
+            return "accepted"
+        if code == 50:
+            return "denied"
+        return "rejected" if code in self.REJECTED else "inconclusive"
+
+    def check(self, dn, name, values, before, code):
+        now = self.current(dn, name)
+        if sorted(now) == sorted(before) and code != 0:
+            return
+        sent = sorted(v.lower() if isinstance(v, bytes) else v.lower().encode() for v in values)
+        if sorted(now) != sorted(before):
+            if sorted(v.lower() for v in now) != sent:
+                return  # someone else changed it meanwhile; leave their value alone
+            self.conn.modify(dn, {name: [(MODIFY_REPLACE, before)]})
+            if sorted(self.current(dn, name)) != sorted(before):
+                log("\n*** WARNING: %s of %s was NOT restored. Set it back by hand to: %s ***\n"
+                    % (name, dn, ", ".join(text(v) for v in before) or "(empty)"))
+                raise NotRolledBack("%s of %s could not be restored" % (name, dn))
+        raise NotRolledBack("the server applied a test write on %s of %s; the original value is back" % (name, dn))
+
+
+TEXT_TYPES = {"string", "string_case_sensitive", "string_ascii", "string_numeric", "telephone", "postal_address"}
+DIGIT_TYPES = {"string_numeric", "telephone"}
+
+
+def samples(meta, dns, base):
+    """(two different valid values, a third one that is never stored)."""
+    vtype, size = meta["value_type"], max(1, meta["min"] or 1)
+    if vtype in DIGIT_TYPES:
+        return ["1" * size, "2" * size], "9" * size
+    if vtype in TEXT_TYPES:
+        return ["a" * size, "b" * size], "z" * size
+    if vtype in ("integer", "enumeration", "large_integer"):
+        low = meta["min"] or 0
+        return [str(low), str(low + 1)], str(low + 2)
+    return {
+        "boolean": (["TRUE"], "FALSE"),
+        "country": (["US", "GB"], "FR"),
+        "datetime": (["20200101000000.0Z", "20200102000000.0Z"], "20200103000000.0Z"),
+        "dn": (dns[:2], base),
+        "binary": ([b"\x01" * size, b"\x02" * size], b"\x03" * size),
+        "jpeg": ([b"\xff\xd8\xff\xe0\x01"], b"\xff\xd8\xff\xe0\x02"),
+    }.get(vtype, (["1"], "2"))
+
+
+TESTABLE_TYPES = TEXT_TYPES | {"integer", "enumeration", "large_integer", "boolean", "country", "datetime",
+                               "dn", "binary", "jpeg"}
+
+
+def can_probe(meta):
+    return not meta["_blocked"] and meta["technical_name"].lower() not in NEVER_PROBE
+
+
+def probe_rights(prober, users, names, schema, base):
+    """For servers that do not report rights: try every attribute on every user."""
+    rows = []
+    for user in users:
+        rdn = user.dn.split("=", 1)[0].strip().lower()
+        others = [u.dn for u in users if u.dn != user.dn] or [user.dn]
+        tested, writable = set(), set()
+        for name in sorted(names):
+            meta = schema[name]
+            if not can_probe(meta) or schema.get(rdn) is meta:
+                continue
+            values, sentinel = samples(meta, others, base)
+            outcome = prober.probe(user.dn, meta["technical_name"], values[:1], sentinel)
+            if outcome in ("accepted", "denied"):
+                tested.add(name)
+            if outcome == "accepted":
+                writable.add(name)
+        rows.append({"dn": user.dn, "known": bool(tested), "allowed": tested, "writable": writable,
+                     "protected": False, "error": None})
+    return rows
+
+
+def longest(accepts, low, high):
+    """Largest length in [low, high) that is accepted; high is known to be refused."""
+    while high - low > 1:
+        middle = (low + high) // 2
+        if accepts(middle):
+            low = middle
+        else:
+            high = middle
+    return low
+
+
+def test_limits(prober, dn, meta, others, base):
+    """Find what one attribute really accepts, on a user the account may edit."""
+    name, vtype, limit = meta["technical_name"], meta["value_type"], meta["max"]
+    values, sentinel = samples(meta, others, base)
+
+    def outcome(vals):
+        return prober.probe(dn, name, vals, sentinel)
+
+    out = {"set": outcome(values[:1]), "error": prober.error, "clear": None}
+    if out["set"] != "accepted":
+        return out
+    out["clear"] = outcome([])
+    if len(values) > 1:
+        out["several_values"] = outcome(values)
+    if vtype == "dn":
+        out["value_must_exist"] = {"rejected": True, "accepted": False}.get(
+            outcome(["CN=ldap-mapper-does-not-exist," + base]))
+    if vtype not in TEXT_TYPES:
+        if vtype in ("integer", "enumeration") and limit is not None:
+            out["max_value_accepted"] = outcome([str(limit)]) == "accepted"
+            out["above_max_rejected"] = outcome([str(limit + 1)]) == "rejected"
+        return out
+
+    char = "1" if vtype in DIGIT_TYPES else "a"
+
+    def fits(size):
+        return outcome([char * size]) == "accepted"
+
+    low = max(1, meta["min"] or 1)
+    if low > 1:
+        out["min_length"] = low if not fits(low - 1) else None
+    known = limit if limit and low <= limit < MAX_PROBE_LENGTH else None
+    # Try the published limit first; search only when the server disagrees.
+    top = known + 1 if known else MAX_PROBE_LENGTH
+    if fits(top):
+        out["max_length"], out["longest_accepted"] = None, top
+        if limit:
+            out["schema_limit_enforced"] = False if known else None
+    else:
+        out["max_length"] = known if known and fits(known) else longest(fits, low, min(top, known or top))
+        out["longest_accepted"] = out["max_length"]
+        if limit:
+            out["schema_limit_enforced"] = True
+    if vtype in ("string", "string_case_sensitive"):
+        out["accepts_arabic"] = outcome(["\u062a" * low]) == "accepted"
+        if out["accepts_arabic"] and out["max_length"]:
+            out["length_counted_in"] = (
+                "characters" if outcome(["\u062a" * out["max_length"]]) == "accepted" else "bytes")
     return out
+
+
+def test_all_limits(prober, users, rights, names, schema, base):
+    tests = {}
+    for name in sorted(names):
+        meta = schema[name]
+        if not can_probe(meta) or meta["value_type"] not in TESTABLE_TYPES:
+            continue
+        rdn_users = {u.dn for u in users if schema.get(u.dn.split("=", 1)[0].strip().lower()) is meta}
+        dn = next((r["dn"] for r in rights if name in r["writable"] and r["dn"] not in rdn_users), None)
+        if dn:
+            others = [u.dn for u in users if u.dn != dn] or [dn]
+            tests[name] = test_limits(prober, dn, meta, others, base)
+    return tests
 
 
 # --------------------------------------------------------------------------
@@ -740,16 +893,11 @@ def parse_args(argv):
     t.add_argument("--ca-file", help="PEM file of your internal CA")
     t.add_argument("--insecure-skip-verify", action="store_true", help="do not check the server certificate")
     t.add_argument("--no-tls", action="store_true", help="no encryption: the password crosses the network in clear")
-    w = p.add_argument_group("live write test (changes the directory briefly)")
-    w.add_argument("--verify-write", action="store_true",
-                   help="set and restore the manager of --test-user, and rewrite its mapped values unchanged")
-    w.add_argument("--test-user", metavar="DN")
-    w.add_argument("--test-manager", metavar="DN")
+    p.add_argument("--read-only", action="store_true",
+                   help="skip the automatic tests and send no modify requests at all")
     args = p.parse_args(argv)
     if args.no_tls and args.starttls:
         p.error("--no-tls and --starttls exclude each other")
-    if args.verify_write and not (args.test_user and args.test_manager):
-        p.error("--verify-write needs --test-user and --test-manager")
     if args.sample < 1:
         p.error("--sample must be at least 1")
     return args
@@ -786,7 +934,8 @@ def run(args):
         log("WARNING: no encryption; the password is sent in clear text.")
     elif args.insecure_skip_verify:
         log("WARNING: the server certificate is not checked.")
-    conn, port = connect(args, get_password(args))
+    password = get_password(args)
+    conn, port = connect(args, password)
     log("Connected to %s:%s" % (args.host, port))
     root, server = discover_server(conn, args, port)
     kind = server["type"]
@@ -803,6 +952,7 @@ def run(args):
     else:
         whoami = None
 
+    must_probe = False
     limits = discover_limits(conn, root, kind)
     users = pick_users(conn, args, base, kind, whoami)
     log("Checking rights on %d user(s)" % len(users))
@@ -832,29 +982,40 @@ def run(args):
             rights = ds389_rights(conn, users, args.bind_dn)
             method = "Get Effective Rights control"
         else:
+            must_probe = True
             rights = [{"dn": u.dn, "known": False, "writable": set(), "allowed": None,
                        "protected": False, "error": None} for u in users]
-            method = "none: this server type does not report effective rights; use --verify-write"
+            method = "none: this server type does not report effective rights"
+
+    prober, tests = Prober(conn, lambda: connect(args, password)[0]), {}
+    testing = {"status": "done", "detail": None}
+    if args.read_only:
+        testing = {"status": "skipped", "detail": "--read-only"}
+    elif server["read_only_server"]:
+        testing = {"status": "skipped", "detail": "this endpoint is read-only"}
+    else:
+        log("Testing limits automatically (nothing is kept)")
+        try:
+            if must_probe:
+                rights = probe_rights(prober, users, names, schema, base)
+                method = "automatic test writes, all discarded"
+            tests = test_all_limits(prober, users, rights, names, schema, base)
+        except NotRolledBack as exc:
+            testing = {"status": "stopped_not_rolled_back", "detail": str(exc)}
+        except (LDAPException, DiscoveryError) as exc:
+            testing = {"status": "stopped", "detail": str(exc)}
+        if testing["detail"]:
+            log("Testing stopped: " + testing["detail"])
+    testing.update({"test_requests": prober.count, "attributes_tested": len(tests)})
+    conn = prober.conn
 
     attributes = [attribute_report(n, schema[n], users, rights, must, rdn) for n in sorted(names)]
+    apply_tests(attributes, tests)
+    if kind == "active_directory":
+        for test in tests.values():
+            if test.get("schema_limit_enforced") is False:
+                test["note"] = "Active Directory enforces schema limits when saving. Keep to the schema limit."
     mapping = odoo_mapping(attributes)
-
-    verify = None
-    if args.verify_write:
-        log("Live write test on %s" % args.test_user)
-        blocked_by_schema = {a["technical_name"] for a in attributes
-                             if a["writable"] == "no" and not a["reasons"][0].startswith("access_denied")}
-        test_names = [r["ldap_attribute"] for r in mapping
-                      if r["ldap_attribute"] and r["use"] == "sync" and r["odoo_field"] != "parent_id"
-                      and r["ldap_attribute"] not in blocked_by_schema]
-        verify = verify_writes(conn, args.test_user, args.test_manager, test_names)
-        results = dict(verify["attributes"], manager=verify["manager"])
-        for row in mapping:
-            row["live_test"] = results.get(row["ldap_attribute"], {}).get("result", "not_tested")
-        apply_live_results(attributes, results)
-        verdicts = {a["technical_name"]: a["writable"] for a in attributes}
-        for row in mapping:
-            row["writable"] = verdicts.get(row["ldap_attribute"], row["writable"])
 
     entry_ops = {
         "modify_attributes": "see attributes[].operations",
@@ -878,13 +1039,13 @@ def run(args):
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "bound_as": args.bind_dn or "anonymous", "server_sees_account_as": whoami, "base_dn": base,
             "rights_method": method,
-            "live_write_test": bool(verify),
+            "automatic_tests": testing,
             "legend": {"yes": "writable on every sampled user", "partial": "writable on some sampled users",
-                       "no": "not writable, see reasons", "unknown": "the server does not tell; needs a live test",
+                       "no": "not writable, see reasons", "unknown": "not determined",
                        "set": "replace the value", "add_value": "add one more value", "clear": "remove the attribute",
                        "min/max": "text length or numeric range from the schema; null = no limit published"},
         },
-        "manager_sync": manager_report(attributes, server, verify),
+        "manager_sync": manager_report(attributes, server),
         "odoo_mapping": mapping,
         "summary": {s: group(s) for s in ("yes", "partial", "unknown", "no")},
         "server": server,
@@ -895,7 +1056,6 @@ def run(args):
             "dn": r["dn"], "rights_known": r["known"], "writable_count": len(r["writable"]) if r["known"] else None,
             "manager_writable": ("manager" in r["writable"]) if r["known"] else None,
             "protected_admin_account": r["protected"], "error": r["error"]} for r in rights],
-        "live_write_test": verify,
         "attributes": attributes,
     }
     write_private(args.output, report)
@@ -907,8 +1067,9 @@ def run(args):
     for blocker in report["manager_sync"]["blockers"]:
         log("  - " + blocker)
     log("Report: %s" % os.path.abspath(args.output))
-    if verify and (verify["manager"]["result"] != "success" or not verify["manager"]["restored"]):
-        return EXIT_VERIFY_FAILED
+    log("Automatic tests: %s, %d requests, %d attributes" % (testing["status"], prober.count, len(tests)))
+    if testing["status"] == "stopped_not_rolled_back":
+        return EXIT_NOT_ROLLED_BACK
     return EXIT_OK
 
 

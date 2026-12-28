@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+# Reports describe a real directory. Never commit them.
+ldap_discovery*.json
+*.json.tmp
+# Local certificates and secrets
+*.pem
+*.crt
+*.key
+password*
+.env
